@@ -665,6 +665,39 @@
         const currentTimeDisplay = document.getElementById('currentTimeDisplay');
         const durationDisplay = document.getElementById('durationDisplay');
 
+        // Audio graph dibuat SEKALI seumur elemen video.
+        // createMediaElementSource() hanya boleh dipanggil sekali per elemen;
+        // panggilan kedua melempar InvalidStateError sehingga export berikutnya
+        // tidak punya track audio (hasil tanpa suara).
+        let audioCtx = null;
+        let mediaSourceNode = null;
+        let audioDestNode = null;
+        let previewGainNode = null;
+
+        function ensureAudioGraph() {
+            if (audioCtx && mediaSourceNode && audioDestNode) return true;
+            try {
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                mediaSourceNode = audioCtx.createMediaElementSource(sourceVideo);
+                audioDestNode = audioCtx.createMediaStreamDestination();
+                previewGainNode = audioCtx.createGain();
+                previewGainNode.gain.value = parseFloat(volumeRange.value);
+                // Suara preview lewat gain (slider volume), track rekaman selalu penuh.
+                mediaSourceNode.connect(previewGainNode);
+                previewGainNode.connect(audioCtx.destination);
+                mediaSourceNode.connect(audioDestNode);
+                // Setelah dialihkan ke Web Audio, volume/muted elemen tidak lagi
+                // mengatur keluaran; pastikan elemen tidak bisu agar sumbernya hidup.
+                sourceVideo.muted = false;
+                sourceVideo.volume = 1;
+                return true;
+            } catch (err) {
+                console.warn('Audio graph gagal dibuat:', err);
+                audioCtx = null; mediaSourceNode = null; audioDestNode = null; previewGainNode = null;
+                return false;
+            }
+        }
+
         // Check Web Speech API Support
         window.addEventListener('DOMContentLoaded', () => {
             const badge = document.getElementById('speechSupportBadge');
@@ -752,7 +785,11 @@
         });
 
         volumeRange.addEventListener('input', (e) => {
-            sourceVideo.volume = e.target.value;
+            if (previewGainNode) {
+                previewGainNode.gain.value = parseFloat(e.target.value);
+            } else {
+                sourceVideo.volume = e.target.value;
+            }
         });
 
         function switchTab(tabName) {
@@ -1390,7 +1427,7 @@
             }
         }
 
-        function startExportProcess() {
+        async function startExportProcess() {
             if (!videoFile) return;
 
             const exportBtn = document.getElementById('exportBtn');
@@ -1404,20 +1441,28 @@
             try {
                 const canvasStream = outputCanvas.captureStream(30);
                 let combinedStream = canvasStream;
+                let audioTrackAdded = false;
 
-                try {
-                    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-                    const sourceNode = audioCtx.createMediaElementSource(sourceVideo);
-                    const destNode = audioCtx.createMediaStreamDestination();
-                    sourceNode.connect(destNode);
-                    sourceNode.connect(audioCtx.destination);
-
-                    if (destNode.stream.getAudioTracks().length > 0) {
-                        combinedStream.addTrack(destNode.stream.getAudioTracks()[0]);
+                // Pakai ulang audio graph yang sama (jangan buat source node baru).
+                if (ensureAudioGraph()) {
+                    // AudioContext bisa berstatus suspended; tanpa resume track-nya bisu.
+                    if (audioCtx.state === 'suspended') await audioCtx.resume();
+                    const tracks = audioDestNode.stream.getAudioTracks();
+                    if (tracks.length > 0) {
+                        combinedStream.addTrack(tracks[0]);
+                        audioTrackAdded = true;
                     }
-                } catch (err) {
-                    console.warn('Audio routing notice:', err);
                 }
+                if (!audioTrackAdded && sourceVideo.captureStream) {
+                    // Cadangan: ambil track audio langsung dari elemen video.
+                    try {
+                        const elStream = sourceVideo.captureStream();
+                        elStream.getAudioTracks().forEach(t => { combinedStream.addTrack(t); audioTrackAdded = true; });
+                    } catch (err) {
+                        console.warn('captureStream elemen gagal:', err);
+                    }
+                }
+                if (!audioTrackAdded) console.warn('Export tanpa track audio: sumber audio tidak tersedia.');
 
                 let mimeType = 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"';
                 let fileExtension = 'mp4';
@@ -1429,7 +1474,8 @@
 
                 const mediaRecorder = new MediaRecorder(combinedStream, {
                     mimeType: mimeType,
-                    videoBitsPerRate: 6000000
+                    videoBitsPerSecond: 6000000,
+                    audioBitsPerSecond: 192000
                 });
 
                 let recordedChunks = [];
@@ -1455,9 +1501,17 @@
                     showModal('Export Berhasil!', `Video ${outputRatio} berhasil ${outputRatio === '16:9' ? 'diunduh utuh tanpa crop' : 'dipangkas'} sebagai ardhana-clip-${outputRatio.replace(':', 'x')}.${fileExtension}.`, 'fa-circle-check');
                 };
 
-                sourceVideo.currentTime = startTime;
-                sourceVideo.play();
-                mediaRecorder.start();
+                sourceVideo.pause();
+                await new Promise(resolve => {
+                    const onSeeked = () => { sourceVideo.removeEventListener('seeked', onSeeked); resolve(); };
+                    sourceVideo.addEventListener('seeked', onSeeked);
+                    sourceVideo.currentTime = startTime;
+                    setTimeout(resolve, 1000);
+                });
+                renderCanvas();
+                await sourceVideo.play();
+                if (audioCtx && audioCtx.state === 'suspended') await audioCtx.resume();
+                mediaRecorder.start(250);
 
                 const clipDuration = endTime - startTime;
                 let renderStartTime = performance.now();
