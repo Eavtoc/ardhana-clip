@@ -585,6 +585,10 @@
                         <span id="exportDurationSummary" class="text-slate-200">0 detik</span>
                     </div>
                     <div class="flex justify-between text-slate-400">
+                        <span id="exportSizeLabel">Perkiraan Ukuran File:</span>
+                        <span id="exportSizeSummary" class="text-slate-200">±0,0 MB</span>
+                    </div>
+                    <div class="flex justify-between text-slate-400">
                         <span>Total Subtitle Overlays:</span>
                         <span id="exportSubSummary" class="text-slate-200">0 Blok Teks</span>
                     </div>
@@ -646,6 +650,11 @@
         let endTime = 0;
         let cropPosition = 50; // 0% (Left) to 100% (Right)
         let outputRatio = '9:16'; // '9:16' (crop) or '16:9' (full frame, no crop)
+
+        // Bitrate export (sama untuk 9:16 dan 16:9); dipakai MediaRecorder
+        // sekaligus untuk menghitung perkiraan ukuran file di panel Export.
+        const EXPORT_VIDEO_BITS_PER_SECOND = 6000000;
+        const EXPORT_AUDIO_BITS_PER_SECOND = 192000;
 
         // Subtitle State
         let subtitles = []; // Array of { id, start, end, text, words: [{word, start, end}] }
@@ -741,6 +750,7 @@
 
         sourceVideo.addEventListener('loadedmetadata', () => {
             videoDuration = sourceVideo.duration;
+            startTime = 0;
             endTime = videoDuration;
 
             document.getElementById('metaDuration').innerText = formatTime(videoDuration);
@@ -751,6 +761,7 @@
 
             document.getElementById('exportBtn').removeAttribute('disabled');
             document.getElementById('exportDurationSummary').innerText = `${videoDuration.toFixed(1)} detik`;
+            updateExportSizeEstimate();
 
             uploadDropzone.classList.add('hidden');
             previewContainer.classList.remove('hidden');
@@ -854,12 +865,30 @@
             }
         }
 
+        function formatMegabytes(bytes) {
+            return `${(bytes / 1000000).toFixed(1).replace('.', ',')} MB`;
+        }
+
+        // Perkiraan ukuran hasil unduhan = total bitrate x durasi klip.
+        // Dipanggil tiap durasi trim / rasio berubah; mengembalikan label ke
+        // "Perkiraan" bila sebelumnya menampilkan ukuran asli hasil export.
+        function updateExportSizeEstimate() {
+            const label = document.getElementById('exportSizeLabel');
+            const summary = document.getElementById('exportSizeSummary');
+            if (!label || !summary) return;
+            const clipDur = Math.max(0, endTime - startTime);
+            const estimatedBytes = ((EXPORT_VIDEO_BITS_PER_SECOND + EXPORT_AUDIO_BITS_PER_SECOND) / 8) * clipDur;
+            label.innerText = 'Perkiraan Ukuran File:';
+            summary.innerText = `±${formatMegabytes(estimatedBytes)}`;
+        }
+
         function updateTrimmerLabels() {
             document.getElementById('startTimeLabel').innerText = formatTime(startTime);
             document.getElementById('endTimeLabel').innerText = formatTime(endTime);
             const clipDur = endTime - startTime;
             document.getElementById('clipDurationBadge').innerText = `Durasi: ${clipDur.toFixed(1)}s`;
             document.getElementById('exportDurationSummary').innerText = `${clipDur.toFixed(1)} detik`;
+            updateExportSizeEstimate();
         }
 
         function setStartTimeToCurrent() {
@@ -921,6 +950,7 @@
             btn169.classList.remove(...(isWide ? idleCls : activeCls));
             btn169.classList.add(...(isWide ? activeCls : idleCls));
 
+            updateExportSizeEstimate();
             renderCanvas();
         }
 
@@ -1853,8 +1883,8 @@
 
                 const mediaRecorder = new MediaRecorder(combinedStream, {
                     mimeType: mimeType,
-                    videoBitsPerSecond: 6000000,
-                    audioBitsPerSecond: 192000
+                    videoBitsPerSecond: EXPORT_VIDEO_BITS_PER_SECOND,
+                    audioBitsPerSecond: EXPORT_AUDIO_BITS_PER_SECOND
                 });
 
                 let recordedChunks = [];
@@ -1881,6 +1911,10 @@
                     } catch (err) {
                         console.warn('Perbaikan metadata gagal, unduh file asli:', err);
                     }
+                    // Tampilkan ukuran asli file hasil menggantikan perkiraan.
+                    document.getElementById('exportSizeLabel').innerText = 'Ukuran File Hasil:';
+                    document.getElementById('exportSizeSummary').innerText = formatMegabytes(blob.size);
+
                     const url = URL.createObjectURL(blob);
 
                     const a = document.createElement('a');
@@ -1892,7 +1926,7 @@
 
                     exportBtn.removeAttribute('disabled');
                     progressContainer.classList.add('hidden');
-                    showModal('Export Berhasil!', `Video ${outputRatio} berhasil ${outputRatio === '16:9' ? 'diunduh utuh tanpa crop' : 'dipangkas'} sebagai ardhana-clip-${outputRatio.replace(':', 'x')}.${fileExtension}.`, 'fa-circle-check');
+                    showModal('Export Berhasil!', `Video ${outputRatio} berhasil ${outputRatio === '16:9' ? 'diunduh utuh tanpa crop' : 'dipangkas'} sebagai ardhana-clip-${outputRatio.replace(':', 'x')}.${fileExtension} (${formatMegabytes(blob.size)}).`, 'fa-circle-check');
                 };
 
                 sourceVideo.pause();
