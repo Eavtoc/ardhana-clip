@@ -1427,6 +1427,385 @@
             }
         }
 
+        // ---- Perbaikan seekability hasil MediaRecorder ----
+        // Chrome menghasilkan MP4 terfragmentasi (moof/mdat, durasi mvhd=0,
+        // tabel sampel kosong) atau WebM tanpa Duration. Galeri Android
+        // membaca durasi 00:00 / 1 detik dan tidak bisa seek maju-mundur.
+        // Di bawah ini fMP4 di-remux menjadi MP4 progresif biasa (moov dengan
+        // stts/stsz/stco/stss lengkap) dan Duration WebM di-patch, semuanya
+        // client-side tanpa library tambahan.
+
+        function mp4ParseBoxes(view, start, end) {
+            const boxes = [];
+            let offset = start;
+            while (offset + 8 <= end) {
+                let size = view.getUint32(offset);
+                const type = String.fromCharCode(view.getUint8(offset + 4), view.getUint8(offset + 5), view.getUint8(offset + 6), view.getUint8(offset + 7));
+                let headerSize = 8;
+                if (size === 1) { size = Number(view.getBigUint64(offset + 8)); headerSize = 16; }
+                else if (size === 0) size = end - offset;
+                if (size < headerSize || offset + size > end) break;
+                boxes.push({ type, start: offset, size, headerSize, contentStart: offset + headerSize, end: offset + size });
+                offset += size;
+            }
+            return boxes;
+        }
+        function mp4Find(boxes, type) { return boxes.find(b => b.type === type); }
+        function mp4Box(type, parts) {
+            let total = 8;
+            parts.forEach(p => total += p.length);
+            const out = new Uint8Array(total);
+            const v = new DataView(out.buffer);
+            v.setUint32(0, total);
+            for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+            let o = 8;
+            parts.forEach(p => { out.set(p, o); o += p.length; });
+            return out;
+        }
+        function mp4FullBox(type, version, flags, parts) {
+            const head = new Uint8Array([version, (flags >> 16) & 255, (flags >> 8) & 255, flags & 255]);
+            return mp4Box(type, [head, ...parts]);
+        }
+        function mp4U32(values) {
+            const a = new Uint8Array(values.length * 4);
+            const v = new DataView(a.buffer);
+            values.forEach((x, i) => v.setUint32(i * 4, x >>> 0));
+            return a;
+        }
+        function mp4Rle(values) {
+            const runs = [];
+            values.forEach(x => {
+                if (runs.length && runs[runs.length - 1][1] === x) runs[runs.length - 1][0]++;
+                else runs.push([1, x]);
+            });
+            return runs;
+        }
+
+        // Mengembalikan array bagian Blob MP4 progresif, atau null bila
+        // input bukan fMP4 / tidak bisa di-remux (pemanggil memakai file asli).
+        function remuxFragmentedMp4(buffer) {
+            const bytes = new Uint8Array(buffer);
+            const view = new DataView(buffer);
+            const top = mp4ParseBoxes(view, 0, bytes.length);
+            const moov = mp4Find(top, 'moov');
+            if (!moov || !top.some(b => b.type === 'moof')) return null;
+            const moovBoxes = mp4ParseBoxes(view, moov.contentStart, moov.end);
+            const mvhd = mp4Find(moovBoxes, 'mvhd');
+            if (!mvhd) return null;
+            const mvhdVersion = view.getUint8(mvhd.contentStart);
+            const movieTimescale = view.getUint32(mvhd.contentStart + (mvhdVersion === 1 ? 20 : 12));
+
+            // Default sampel per track dari mvex/trex.
+            const trexDefaults = {};
+            const mvex = mp4Find(moovBoxes, 'mvex');
+            if (mvex) {
+                mp4ParseBoxes(view, mvex.contentStart, mvex.end).filter(b => b.type === 'trex').forEach(trex => {
+                    const p = trex.contentStart + 4;
+                    trexDefaults[view.getUint32(p)] = {
+                        duration: view.getUint32(p + 8),
+                        size: view.getUint32(p + 12),
+                        flags: view.getUint32(p + 16)
+                    };
+                });
+            }
+
+            // Metadata track dari moov.
+            const tracks = [];
+            moovBoxes.filter(b => b.type === 'trak').forEach(trak => {
+                const trakBoxes = mp4ParseBoxes(view, trak.contentStart, trak.end);
+                const tkhd = mp4Find(trakBoxes, 'tkhd');
+                const mdia = mp4Find(trakBoxes, 'mdia');
+                if (!tkhd || !mdia) return;
+                const tkhdVersion = view.getUint8(tkhd.contentStart);
+                const trackId = view.getUint32(tkhd.contentStart + (tkhdVersion === 1 ? 20 : 12));
+                const mdiaBoxes = mp4ParseBoxes(view, mdia.contentStart, mdia.end);
+                const mdhd = mp4Find(mdiaBoxes, 'mdhd');
+                const hdlr = mp4Find(mdiaBoxes, 'hdlr');
+                const minf = mp4Find(mdiaBoxes, 'minf');
+                if (!mdhd || !hdlr || !minf) return;
+                const mdhdVersion = view.getUint8(mdhd.contentStart);
+                const timescale = view.getUint32(mdhd.contentStart + (mdhdVersion === 1 ? 20 : 12));
+                const handler = String.fromCharCode(view.getUint8(hdlr.contentStart + 8), view.getUint8(hdlr.contentStart + 9), view.getUint8(hdlr.contentStart + 10), view.getUint8(hdlr.contentStart + 11));
+                const minfBoxes = mp4ParseBoxes(view, minf.contentStart, minf.end);
+                const stbl = mp4Find(minfBoxes, 'stbl');
+                if (!stbl) return;
+                const stsd = mp4Find(mp4ParseBoxes(view, stbl.contentStart, stbl.end), 'stsd');
+                if (!stsd) return;
+                const mediaHeader = minfBoxes.find(b => ['vmhd', 'smhd', 'nmhd'].includes(b.type));
+                const dinf = mp4Find(minfBoxes, 'dinf');
+                tracks.push({
+                    trackId, timescale, handler,
+                    tkhdRaw: bytes.slice(tkhd.start, tkhd.end),
+                    mdhdRaw: bytes.slice(mdhd.start, mdhd.end),
+                    hdlrRaw: bytes.slice(hdlr.start, hdlr.end),
+                    mediaHeaderRaw: mediaHeader ? bytes.slice(mediaHeader.start, mediaHeader.end) : null,
+                    dinfRaw: dinf ? bytes.slice(dinf.start, dinf.end) : null,
+                    stsdRaw: bytes.slice(stsd.start, stsd.end),
+                    samples: []
+                });
+            });
+            if (!tracks.length) return null;
+            const trackById = {};
+            tracks.forEach(t => trackById[t.trackId] = t);
+
+            // Kumpulkan sampel dari semua moof/trun.
+            for (const box of top) {
+                if (box.type !== 'moof') continue;
+                const moofBoxes = mp4ParseBoxes(view, box.contentStart, box.end);
+                for (const traf of moofBoxes.filter(b => b.type === 'traf')) {
+                    const trafBoxes = mp4ParseBoxes(view, traf.contentStart, traf.end);
+                    const tfhd = mp4Find(trafBoxes, 'tfhd');
+                    const tfdt = mp4Find(trafBoxes, 'tfdt');
+                    if (!tfhd) return null;
+                    const tfhdFlags = view.getUint32(tfhd.contentStart) & 0xffffff;
+                    const trackId = view.getUint32(tfhd.contentStart + 4);
+                    const track = trackById[trackId];
+                    if (!track) continue;
+                    const trex = trexDefaults[trackId] || { duration: 0, size: 0, flags: 0 };
+                    let p = tfhd.contentStart + 8;
+                    let baseOffset = null;
+                    if (tfhdFlags & 0x000001) { baseOffset = Number(view.getBigUint64(p)); p += 8; }
+                    if (tfhdFlags & 0x000002) p += 4;
+                    let defDuration = trex.duration, defSize = trex.size, defFlags = trex.flags;
+                    if (tfhdFlags & 0x000008) { defDuration = view.getUint32(p); p += 4; }
+                    if (tfhdFlags & 0x000010) { defSize = view.getUint32(p); p += 4; }
+                    if (tfhdFlags & 0x000020) { defFlags = view.getUint32(p); p += 4; }
+                    let dts = 0;
+                    if (tfdt) {
+                        dts = view.getUint8(tfdt.contentStart) === 1
+                            ? Number(view.getBigUint64(tfdt.contentStart + 4))
+                            : view.getUint32(tfdt.contentStart + 4);
+                    } else if (track.samples.length) {
+                        const last = track.samples[track.samples.length - 1];
+                        dts = last.dts + last.duration;
+                    }
+                    const base = baseOffset !== null ? baseOffset : box.start; // default-base-is-moof
+                    let dataCursor = null;
+                    for (const trun of trafBoxes.filter(b => b.type === 'trun')) {
+                        const trunVersion = view.getUint8(trun.contentStart);
+                        const trunFlags = view.getUint32(trun.contentStart) & 0xffffff;
+                        const sampleCount = view.getUint32(trun.contentStart + 4);
+                        let q = trun.contentStart + 8;
+                        let dataOffset = null, firstFlags = null;
+                        if (trunFlags & 0x000001) { dataOffset = view.getInt32(q); q += 4; }
+                        if (trunFlags & 0x000004) { firstFlags = view.getUint32(q); q += 4; }
+                        let samplePos = dataOffset !== null ? base + dataOffset
+                            : (dataCursor !== null ? dataCursor : base);
+                        for (let i = 0; i < sampleCount; i++) {
+                            let duration = defDuration, size = defSize;
+                            let flags = (i === 0 && firstFlags !== null) ? firstFlags : defFlags;
+                            let cto = 0;
+                            if (trunFlags & 0x000100) { duration = view.getUint32(q); q += 4; }
+                            if (trunFlags & 0x000200) { size = view.getUint32(q); q += 4; }
+                            if (trunFlags & 0x000400) { flags = view.getUint32(q); q += 4; }
+                            if (trunFlags & 0x000800) { cto = trunVersion === 1 ? view.getInt32(q) : view.getUint32(q); q += 4; }
+                            if (!size || samplePos < 0 || samplePos + size > bytes.length) return null;
+                            track.samples.push({ offset: samplePos, size, duration, flags, cto, dts });
+                            samplePos += size;
+                            dts += duration;
+                        }
+                        dataCursor = samplePos;
+                    }
+                }
+            }
+            if (tracks.some(t => !t.samples.length)) return null;
+
+            // Durasi & edit list per track.
+            tracks.forEach(t => {
+                t.samples.sort((a, b) => a.dts - b.dts);
+                t.mediaDuration = Math.max(...t.samples.map(s => s.dts + s.duration));
+                t.minPresentation = Math.min(...t.samples.map(s => s.dts + s.cto));
+                t.presentationDuration = Math.max(...t.samples.map(s => s.dts + s.cto + s.duration)) - t.minPresentation;
+                t.dataBytes = t.samples.reduce((sum, s) => sum + s.size, 0);
+            });
+            const movieDuration = Math.max(...tracks.map(t =>
+                Math.round(t.presentationDuration * movieTimescale / t.timescale)));
+
+            function patchDuration(raw, version, duration, fieldOffsetV0, fieldOffsetV1) {
+                const out = raw.slice();
+                const v = new DataView(out.buffer, out.byteOffset, out.byteLength);
+                if (version === 1) v.setBigUint64(8 + fieldOffsetV1, BigInt(Math.round(duration)));
+                else v.setUint32(8 + fieldOffsetV0, Math.round(duration) >>> 0);
+                return out;
+            }
+
+            function buildMoov(chunkOffsets) {
+                const mvhdOut = patchDuration(bytes.slice(mvhd.start, mvhd.end), mvhdVersion, movieDuration, 16, 24);
+                const trakParts = tracks.map((t, ti) => {
+                    const tkhdOut = patchDuration(t.tkhdRaw, t.tkhdRaw[8],
+                        Math.round(t.presentationDuration * movieTimescale / t.timescale), 20, 28);
+                    const mdhdOut = patchDuration(t.mdhdRaw, t.mdhdRaw[8], t.mediaDuration, 16, 24);
+                    const sttsRuns = mp4Rle(t.samples.map(s => s.duration));
+                    const stblParts = [t.stsdRaw,
+                        mp4FullBox('stts', 0, 0, [mp4U32([sttsRuns.length, ...sttsRuns.flat()])])];
+                    if (t.samples.some(s => s.cto !== 0)) {
+                        const cttsRuns = mp4Rle(t.samples.map(s => s.cto));
+                        const cttsVersion = t.samples.some(s => s.cto < 0) ? 1 : 0;
+                        stblParts.push(mp4FullBox('ctts', cttsVersion, 0,
+                            [mp4U32([cttsRuns.length, ...cttsRuns.flat()])]));
+                    }
+                    if (t.handler === 'vide') {
+                        const keyframes = t.samples
+                            .map((s, i) => (s.flags & 0x00010000) ? null : i + 1)
+                            .filter(x => x !== null);
+                        if (keyframes.length && keyframes.length < t.samples.length) {
+                            stblParts.push(mp4FullBox('stss', 0, 0, [mp4U32([keyframes.length, ...keyframes])]));
+                        }
+                    }
+                    stblParts.push(mp4FullBox('stsc', 0, 0, [mp4U32([1, 1, t.samples.length, 1])]));
+                    stblParts.push(mp4FullBox('stsz', 0, 0,
+                        [mp4U32([0, t.samples.length, ...t.samples.map(s => s.size)])]));
+                    stblParts.push(mp4FullBox('stco', 0, 0, [mp4U32([1, chunkOffsets[ti]])]));
+                    const minfParts = [];
+                    if (t.mediaHeaderRaw) minfParts.push(t.mediaHeaderRaw);
+                    if (t.dinfRaw) minfParts.push(t.dinfRaw);
+                    minfParts.push(mp4Box('stbl', stblParts));
+                    const mdiaOut = mp4Box('mdia', [mdhdOut, t.hdlrRaw, mp4Box('minf', minfParts)]);
+                    const trakChildren = [tkhdOut];
+                    if (t.minPresentation !== 0) {
+                        const elstPayload = new Uint8Array(20);
+                        const ev = new DataView(elstPayload.buffer);
+                        ev.setUint32(0, 1);
+                        ev.setUint32(4, Math.round(t.presentationDuration * movieTimescale / t.timescale));
+                        ev.setInt32(8, Math.round(t.minPresentation));
+                        ev.setInt16(12, 1);
+                        trakChildren.push(mp4Box('edts', [mp4FullBox('elst', 0, 0, [elstPayload])]));
+                    }
+                    trakChildren.push(mdiaOut);
+                    return mp4Box('trak', trakChildren);
+                });
+                return mp4Box('moov', [mvhdOut, ...trakParts]);
+            }
+
+            const ftyp = mp4Box('ftyp', [new Uint8Array([
+                0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0, // isom, minor 512
+                0x69, 0x73, 0x6f, 0x6d, 0x69, 0x73, 0x6f, 0x32, // isom iso2
+                0x61, 0x76, 0x63, 0x31, 0x6d, 0x70, 0x34, 0x31  // avc1 mp41
+            ])]);
+            // Dua lintasan: ukur moov dulu agar offset stco tepat.
+            const moovLength = buildMoov(tracks.map(() => 0)).length;
+            let cursor = ftyp.length + moovLength + 8;
+            const chunkOffsets = tracks.map(t => { const o = cursor; cursor += t.dataBytes; return o; });
+            const moovOut = buildMoov(chunkOffsets);
+            const mdatHeader = new Uint8Array(8);
+            new DataView(mdatHeader.buffer).setUint32(0, 8 + tracks.reduce((s, t) => s + t.dataBytes, 0));
+            mdatHeader.set([0x6d, 0x64, 0x61, 0x74], 4); // 'mdat'
+            const parts = [ftyp, moovOut, mdatHeader];
+            tracks.forEach(t => t.samples.forEach(s => parts.push(bytes.subarray(s.offset, s.offset + s.size))));
+            return parts;
+        }
+
+        // Patch elemen Duration pada Info WebM agar durasi terbaca & bisa seek.
+        function patchWebmDuration(buffer, durationSeconds) {
+            const bytes = new Uint8Array(buffer);
+            const view = new DataView(buffer);
+            function readId(pos) {
+                const first = bytes[pos];
+                let len = 1;
+                while (len <= 4 && !(first & (0x80 >> (len - 1)))) len++;
+                if (len > 4 || pos + len > bytes.length) return null;
+                let id = 0;
+                for (let i = 0; i < len; i++) id = id * 256 + bytes[pos + i];
+                return { id, len };
+            }
+            function readSize(pos) {
+                const first = bytes[pos];
+                let len = 1;
+                while (len <= 8 && !(first & (0x80 >> (len - 1)))) len++;
+                if (len > 8 || pos + len > bytes.length) return null;
+                let value = first & (0xff >> len);
+                let unknown = value === (0xff >> len);
+                for (let i = 1; i < len; i++) {
+                    value = value * 256 + bytes[pos + i];
+                    if (bytes[pos + i] !== 0xff) unknown = false;
+                }
+                return { value, len, unknown };
+            }
+            function encodeSize(value, len) {
+                const out = new Uint8Array(len);
+                let v = value;
+                for (let i = len - 1; i >= 0; i--) { out[i] = v % 256; v = Math.floor(v / 256); }
+                out[0] |= 0x80 >> (len - 1);
+                return out;
+            }
+            const ebml = readId(0);
+            if (!ebml || ebml.id !== 0x1a45dfa3) return null;
+            const ebmlSize = readSize(ebml.len);
+            if (!ebmlSize) return null;
+            let pos = ebml.len + ebmlSize.len + ebmlSize.value;
+            const segment = readId(pos);
+            if (!segment || segment.id !== 0x18538067) return null;
+            const segmentSizePos = pos + segment.len;
+            const segmentSize = readSize(segmentSizePos);
+            if (!segmentSize) return null;
+            const segmentContent = segmentSizePos + segmentSize.len;
+            const segmentEnd = segmentSize.unknown ? bytes.length : segmentContent + segmentSize.value;
+
+            let info = null;
+            pos = segmentContent;
+            while (pos < segmentEnd) {
+                const el = readId(pos);
+                if (!el) break;
+                const size = readSize(pos + el.len);
+                if (!size) break;
+                const content = pos + el.len + size.len;
+                if (el.id === 0x1549a966) { info = { start: pos, sizePos: pos + el.len, size, content }; break; }
+                if (el.id === 0x1f43b675) break; // Cluster: Info sudah lewat
+                if (size.unknown) break;
+                pos = content + size.value;
+            }
+            if (!info || info.size.unknown) return null;
+
+            let timestampScale = 1000000;
+            let durationEl = null;
+            pos = info.content;
+            const infoEnd = info.content + info.size.value;
+            while (pos < infoEnd) {
+                const el = readId(pos);
+                if (!el) break;
+                const size = readSize(pos + el.len);
+                if (!size || size.unknown) break;
+                const content = pos + el.len + size.len;
+                if (el.id === 0x2ad7b1) {
+                    timestampScale = 0;
+                    for (let i = 0; i < size.value; i++) timestampScale = timestampScale * 256 + bytes[content + i];
+                } else if (el.id === 0x4489) {
+                    durationEl = { content, size: size.value };
+                }
+                pos = content + size.value;
+            }
+            const durationValue = durationSeconds * 1e9 / timestampScale;
+
+            if (durationEl && (durationEl.size === 4 || durationEl.size === 8)) {
+                const out = bytes.slice();
+                const ov = new DataView(out.buffer, out.byteOffset, out.byteLength);
+                if (durationEl.size === 8) ov.setFloat64(durationEl.content, durationValue);
+                else ov.setFloat32(durationEl.content, durationValue);
+                return out;
+            }
+            // Duration belum ada: sisipkan elemen float64 di awal Info dan
+            // sesuaikan ukuran Info (dan Segment bila ukurannya diketahui).
+            const durationElement = new Uint8Array(11);
+            durationElement.set([0x44, 0x89, 0x88], 0);
+            new DataView(durationElement.buffer).setFloat64(3, durationValue);
+            const infoSizeEncoded = encodeSize(info.size.value + durationElement.length, 4);
+            const delta = (infoSizeEncoded.length - info.size.len) + durationElement.length;
+            const parts = [];
+            if (!segmentSize.unknown) {
+                parts.push(bytes.subarray(0, segmentSizePos));
+                parts.push(encodeSize(segmentSize.value + delta + (8 - segmentSize.len), 8));
+                parts.push(bytes.subarray(segmentContent, info.sizePos));
+            } else {
+                parts.push(bytes.subarray(0, info.sizePos));
+            }
+            parts.push(infoSizeEncoded, durationElement, bytes.subarray(info.content));
+            const total = parts.reduce((s, p) => s + p.length, 0);
+            const out = new Uint8Array(total);
+            let o = 0;
+            parts.forEach(p => { out.set(p, o); o += p.length; });
+            return out;
+        }
+
         async function startExportProcess() {
             if (!videoFile) return;
 
@@ -1485,8 +1864,23 @@
                     }
                 };
 
-                mediaRecorder.onstop = () => {
-                    const blob = new Blob(recordedChunks, { type: mimeType.split(';')[0] });
+                let recordStartTime = 0;
+                mediaRecorder.onstop = async () => {
+                    let blob = new Blob(recordedChunks, { type: mimeType.split(';')[0] });
+                    try {
+                        // Perbaiki metadata agar galeri membaca durasi & bisa seek.
+                        const recordedSeconds = Math.max(0.1, (performance.now() - recordStartTime) / 1000);
+                        const rawBuffer = await blob.arrayBuffer();
+                        if (fileExtension === 'mp4') {
+                            const parts = remuxFragmentedMp4(rawBuffer);
+                            if (parts) blob = new Blob(parts, { type: 'video/mp4' });
+                        } else {
+                            const patched = patchWebmDuration(rawBuffer, recordedSeconds);
+                            if (patched) blob = new Blob([patched], { type: 'video/webm' });
+                        }
+                    } catch (err) {
+                        console.warn('Perbaikan metadata gagal, unduh file asli:', err);
+                    }
                     const url = URL.createObjectURL(blob);
 
                     const a = document.createElement('a');
@@ -1511,6 +1905,7 @@
                 renderCanvas();
                 await sourceVideo.play();
                 if (audioCtx && audioCtx.state === 'suspended') await audioCtx.resume();
+                recordStartTime = performance.now();
                 mediaRecorder.start(250);
 
                 const clipDuration = endTime - startTime;
