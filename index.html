@@ -144,19 +144,26 @@
                 <div class="flex items-center justify-between">
                     <div class="flex items-center gap-2">
                         <span class="w-2.5 h-2.5 rounded-full bg-primary animate-ping"></span>
-                        <h2 class="text-sm font-bold text-slate-200">Live 9:16 Vertical Canvas</h2>
+                        <h2 id="canvasTitle" class="text-sm font-bold text-slate-200">Live 9:16 Vertical Canvas</h2>
                     </div>
                     <div class="flex items-center gap-2">
                         <button id="toggleSafeZoneBtn" onclick="toggleSafeZone()" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-2.5 py-1 rounded-lg border border-slate-700 transition flex items-center gap-1.5" title="Tampilkan Panduan Safe Zone TikTok/Reels/Shorts">
                             <i class="fa-solid fa-border-all text-primary"></i>
                             <span>Safe Zone</span>
                         </button>
-                        <span class="text-xs bg-slate-800 text-slate-400 px-2 py-0.5 rounded font-mono">1080x1920</span>
+                        <span id="canvasResLabel" class="text-xs bg-slate-800 text-slate-400 px-2 py-0.5 rounded font-mono">1080x1920</span>
                     </div>
                 </div>
 
-                <!-- 9:16 Aspect Ratio Canvas Container -->
-                <div class="relative w-full aspect-[9/16] bg-black rounded-xl overflow-hidden shadow-2xl flex items-center justify-center border border-slate-800">
+                <!-- Output Ratio Selector -->
+                <div class="flex items-center gap-2">
+                    <span class="text-xs text-slate-400 font-medium">Rasio Output:</span>
+                    <button id="ratioBtn-9x16" onclick="setOutputRatio('9:16')" class="flex-1 py-2 px-3 rounded-xl text-xs font-semibold transition border bg-primary text-white border-primary">9:16 Vertikal (Crop)</button>
+                    <button id="ratioBtn-16x9" onclick="setOutputRatio('16:9')" class="flex-1 py-2 px-3 rounded-xl text-xs font-semibold transition border bg-slate-950 text-slate-300 border-slate-800 hover:border-primary">16:9 Horizontal (Tanpa Crop)</button>
+                </div>
+
+                <!-- Aspect Ratio Canvas Container -->
+                <div id="canvasContainer" class="relative w-full aspect-[9/16] bg-black rounded-xl overflow-hidden shadow-2xl flex items-center justify-center border border-slate-800">
                     <canvas id="outputCanvas" width="1080" height="1920" class="w-full h-full object-contain"></canvas>
                     
                     <!-- Platform Safe Zone Overlay -->
@@ -302,7 +309,7 @@
                 </div>
 
                 <!-- Horizontal Crop & Framing Section -->
-                <div class="space-y-4 border-t border-slate-800 pt-5">
+                <div id="cropSection" class="space-y-4 border-t border-slate-800 pt-5">
                     <div class="flex items-center justify-between">
                         <div>
                             <h3 class="text-sm font-bold text-slate-200 flex items-center gap-2">
@@ -561,11 +568,11 @@
                     <div>
                         <h3 class="text-base font-bold text-slate-100 flex items-center gap-2">
                             <i class="fa-solid fa-bolt text-primary"></i>
-                            <span>Export Video 9:16 (Smooth Frame Engine)</span>
+                            <span id="exportTitle">Export Video 9:16 (Smooth Frame Engine)</span>
                         </h3>
                         <p class="text-xs text-slate-400">Render presisi anti-stuttering dengan transkrip subtitle menyatu sempurna.</p>
                     </div>
-                    <span class="text-xs bg-primary/20 text-primary font-mono px-3 py-1 rounded-full border border-primary/30">1080x1920 @ 30fps</span>
+                    <span id="exportResLabel" class="text-xs bg-primary/20 text-primary font-mono px-3 py-1 rounded-full border border-primary/30">1080x1920 @ 30fps</span>
                 </div>
 
                 <div class="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3 font-mono text-xs">
@@ -597,7 +604,7 @@
                 <!-- Main CTA Export Button -->
                 <button onclick="startExportProcess()" id="exportBtn" disabled class="w-full bg-primary hover:bg-primary-hover disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold py-4 px-6 rounded-2xl transition shadow-xl shadow-primary/25 flex items-center justify-center gap-3 text-base">
                     <i class="fa-solid fa-cloud-arrow-down text-xl"></i>
-                    <span>⚡ Pangkas & Unduh MP4</span>
+                    <span id="exportBtnText">⚡ Pangkas & Unduh MP4</span>
                 </button>
 
                 <p class="text-[11px] text-center text-slate-500">
@@ -638,6 +645,7 @@
         let startTime = 0;
         let endTime = 0;
         let cropPosition = 50; // 0% (Left) to 100% (Right)
+        let outputRatio = '9:16'; // '9:16' (crop) or '16:9' (full frame, no crop)
 
         // Subtitle State
         let subtitles = []; // Array of { id, start, end, text, words: [{word, start, end}] }
@@ -843,6 +851,40 @@
         function setCropPreset(val) {
             document.getElementById('cropSlider').value = val;
             updateCropPosition(val);
+        }
+
+        function setOutputRatio(ratio) {
+            outputRatio = ratio;
+            const isWide = ratio === '16:9';
+
+            outputCanvas.width = isWide ? 1920 : 1080;
+            outputCanvas.height = isWide ? 1080 : 1920;
+
+            const container = document.getElementById('canvasContainer');
+            container.classList.toggle('aspect-[9/16]', !isWide);
+            container.classList.toggle('aspect-[16/9]', isWide);
+            container.style.aspectRatio = isWide ? '16 / 9' : '9 / 16';
+
+            document.getElementById('canvasTitle').innerText = isWide ? 'Live 16:9 Horizontal Canvas' : 'Live 9:16 Vertical Canvas';
+            document.getElementById('canvasResLabel').innerText = isWide ? '1920x1080' : '1080x1920';
+            document.getElementById('exportTitle').innerText = `Export Video ${ratio} (Smooth Frame Engine)`;
+            document.getElementById('exportResLabel').innerText = isWide ? '1920x1080 @ 30fps' : '1080x1920 @ 30fps';
+            document.getElementById('exportBtnText').innerText = isWide ? '⚡ Unduh MP4 16:9' : '⚡ Pangkas & Unduh MP4';
+
+            // Crop controls only apply to 9:16
+            document.getElementById('cropSection').classList.toggle('hidden', isWide);
+            document.getElementById('cropSlider').disabled = isWide;
+
+            const btn916 = document.getElementById('ratioBtn-9x16');
+            const btn169 = document.getElementById('ratioBtn-16x9');
+            const activeCls = ['bg-primary', 'text-white', 'border-primary'];
+            const idleCls = ['bg-slate-950', 'text-slate-300', 'border-slate-800'];
+            btn916.classList.remove(...(isWide ? activeCls : idleCls));
+            btn916.classList.add(...(isWide ? idleCls : activeCls));
+            btn169.classList.remove(...(isWide ? idleCls : activeCls));
+            btn169.classList.add(...(isWide ? activeCls : idleCls));
+
+            renderCanvas();
         }
 
         function toggleSafeZone() {
@@ -1244,8 +1286,9 @@
         function renderCanvas() {
             if (!sourceVideo.readyState >= 2) return;
 
-            const targetW = 1080;
-            const targetH = 1920;
+            const isWide = outputRatio === '16:9';
+            const targetW = isWide ? 1920 : 1080;
+            const targetH = isWide ? 1080 : 1920;
 
             // Clear Background
             ctx.fillStyle = '#000000';
@@ -1254,21 +1297,31 @@
             const vW = sourceVideo.videoWidth;
             const vH = sourceVideo.videoHeight;
 
-            // Compute 9:16 Crop
-            let srcCropW = vH * (targetW / targetH);
-            let srcCropH = vH;
+            if (isWide) {
+                // 16:9: draw full frame uncropped, letterboxed on black if needed
+                if (vW > 0 && vH > 0) {
+                    const scale = Math.min(targetW / vW, targetH / vH);
+                    const drawW = vW * scale;
+                    const drawH = vH * scale;
+                    ctx.drawImage(sourceVideo, 0, 0, vW, vH, (targetW - drawW) / 2, (targetH - drawH) / 2, drawW, drawH);
+                }
+            } else {
+                // Compute 9:16 Crop
+                let srcCropW = vH * (targetW / targetH);
+                let srcCropH = vH;
 
-            if (srcCropW > vW) {
-                srcCropW = vW;
-                srcCropH = vW * (targetH / targetW);
+                if (srcCropW > vW) {
+                    srcCropW = vW;
+                    srcCropH = vW * (targetH / targetW);
+                }
+
+                let maxOffsetX = vW - srcCropW;
+                let currentOffsetX = (cropPosition / 100) * maxOffsetX;
+                let srcY = (vH - srcCropH) / 2;
+
+                // Draw Video Frame
+                ctx.drawImage(sourceVideo, currentOffsetX, srcY, srcCropW, srcCropH, 0, 0, targetW, targetH);
             }
-
-            let maxOffsetX = vW - srcCropW;
-            let currentOffsetX = (cropPosition / 100) * maxOffsetX;
-            let srcY = (vH - srcCropH) / 2;
-
-            // Draw Video Frame
-            ctx.drawImage(sourceVideo, currentOffsetX, srcY, srcCropW, srcCropH, 0, 0, targetW, targetH);
 
             // Render Karaoke Active Subtitles
             const currentT = sourceVideo.currentTime;
@@ -1276,11 +1329,11 @@
 
             if (activeSub) {
                 const fontName = document.getElementById('subFontFamily').value;
-                const fontSizePx = parseInt(document.getElementById('subFontSize').value) * (targetW / 540);
+                const fontSizePx = parseInt(document.getElementById('subFontSize').value) * (targetH / 960);
                 const textColor = document.getElementById('subTextColor').value;
                 const activeColor = document.getElementById('subActiveColor').value;
                 const strokeColor = document.getElementById('subStrokeColor').value;
-                const strokeWidth = parseInt(document.getElementById('subStrokeWidth').value) * (targetW / 540);
+                const strokeWidth = parseInt(document.getElementById('subStrokeWidth').value) * (targetH / 960);
                 const bgType = document.getElementById('subBgType').value;
                 const textCase = document.getElementById('subTextCase').value;
                 const posYPercent = parseInt(document.getElementById('subPosY').value) / 100;
@@ -1392,14 +1445,14 @@
 
                     const a = document.createElement('a');
                     a.href = url;
-                    a.download = `ardhana-clip-9x16.${fileExtension}`;
+                    a.download = `ardhana-clip-${outputRatio.replace(':', 'x')}.${fileExtension}`;
                     document.body.appendChild(a);
                     a.click();
                     document.body.removeChild(a);
 
                     exportBtn.removeAttribute('disabled');
                     progressContainer.classList.add('hidden');
-                    showModal('Export Berhasil!', `Video vertikal 9:16 berhasil dipangkas dan diunduh sebagai ardhana-clip-9x16.${fileExtension}.`, 'fa-circle-check');
+                    showModal('Export Berhasil!', `Video ${outputRatio} berhasil ${outputRatio === '16:9' ? 'diunduh utuh tanpa crop' : 'dipangkas'} sebagai ardhana-clip-${outputRatio.replace(':', 'x')}.${fileExtension}.`, 'fa-circle-check');
                 };
 
                 sourceVideo.currentTime = startTime;
